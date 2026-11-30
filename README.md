@@ -1,5 +1,5 @@
 Name: [LocalSend](https://github.com/localsend/localsend) Portable
-Version: 1.18.2 (58)
+Version: 1.19.0 (65)
 PortableApps.com Link: [Local Send Portable](https://portableapps.com/node/79564)
 
 Description:

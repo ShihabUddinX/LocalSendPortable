@@ -1,4 +1,3 @@
-
 ${SegmentFile}
 !include WinMessages.nsh
 !include StrFunc.nsh
@@ -7,53 +6,13 @@ ${SegmentFile}
 ${StrRep}
 
 
-; ==========================================
-; LocalSend - Remove SendTo Shortcut
-; ==========================================
-
-!macro CheckSendToShortcut
-
-	FileOpen $R9 "$PLUGINSDIR\CheckSendTo.ps1" w
-
-	FileWrite $R9 "$$ErrorActionPreference = 'Stop'$\r$\n"
-	FileWrite $R9 "try {$\r$\n"
-	FileWrite $R9 "    $$Link = '$APPDATA\Microsoft\Windows\SendTo\LocalSend.lnk'$\r$\n"
-	FileWrite $R9 "    if (Test-Path -LiteralPath $$Link -PathType Leaf) {$\r$\n"
-	FileWrite $R9 "        $$Shell = New-Object -ComObject WScript.Shell$\r$\n"
-	FileWrite $R9 "        $$Shortcut = $$Shell.CreateShortcut($$Link)$\r$\n"
-	FileWrite $R9 "        $$Target = [IO.Path]::GetFullPath($$Shortcut.TargetPath)$\r$\n"
-	FileWrite $R9 "        $$Targets = @($\r$\n"
-	FileWrite $R9 "            [IO.Path]::GetFullPath('$EXEDIR\App\LocalSend64\localsend_app.exe'),$\r$\n"
-	FileWrite $R9 "            [IO.Path]::GetFullPath('$EXEDIR\App\LocalSendarm64\localsend_app.exe')$\r$\n"
-	FileWrite $R9 "        )$\r$\n"
-	FileWrite $R9 "        if ($$Targets -contains $$Target) {$\r$\n"
-	FileWrite $R9 "            Remove-Item -LiteralPath $$Link -Force$\r$\n"
-	FileWrite $R9 "        }$\r$\n"
-	FileWrite $R9 "    }$\r$\n"
-	FileWrite $R9 "} catch {}$\r$\n"
-
-	FileClose $R9
-
-	nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "$PLUGINSDIR\CheckSendTo.ps1"'
-
-	Pop $R8
-	Pop $R7
-
-	Delete "$PLUGINSDIR\CheckSendTo.ps1"
-
-!macroend
-
-
 ${SegmentInit}
-
-	!insertmacro CheckSendToShortcut
-
 	ReadRegStr $0 HKLM "HARDWARE\DESCRIPTION\System" "Identifier"
 	StrCpy $1 $0 3 0
 
 	${If} $1 == "ARM"
 		${ReadLauncherConfig} $ProgramExecutable Launch ProgramExecutableARM64
-		${SetEnvironmentVariablesPath} FullAppDir "$EXEDIR\App\LocalSendarm64"
+		${SetEnvironmentVariablesPath} FullAppDir "$EXEDIR\App\LocalSendARM64"
 	${Else}
 		${If} $Bits = 64
 			${SetEnvironmentVariablesPath} FullAppDir "$EXEDIR\App\LocalSend64"
@@ -64,28 +23,20 @@ ${SegmentInit}
 			${EndIf}
 		${EndIf}
 	${EndIf}
-
 !macroend
 
 
 ${Segment.onInit}
-
-	!insertmacro CheckSendToShortcut
-
 	ReadRegStr $0 HKLM "Software\Microsoft\Windows NT\CurrentVersion" "CurrentBuild"
 
 	${If} $0 < 10240
 		MessageBox MB_OK|MB_ICONSTOP "LocalSend only runs on Windows 10 or later!"
 		Abort
 	${EndIf}
-
 !macroend
 
 
 ${SegmentPre}
-
-	!insertmacro CheckSendToShortcut
-
 	${If} ${FileExists} "$EXEDIR\Data\settings\settings.json"
 		; Determine if running from the PortableApps.com Menu
 		ReadEnvStr $0 "PortableApps.comLocaleCode2_INTERNAL"
@@ -191,12 +142,5 @@ ${SegmentPre}
 		Delete "$EXEDIR\Data\Settings\UpdateDestination.jq"
 
 	${EndIf}
-
-!macroend
-
-
-${SegmentPost}
-
-	!insertmacro CheckSendToShortcut
 
 !macroend

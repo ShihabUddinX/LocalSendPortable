@@ -90,11 +90,6 @@ ${Segment.onInit}
 		Abort
 	${EndIf}
 
-!macroend
-
-
-${SegmentPre}
-
 ; Read IgnoreLanguage
 ReadEnvStr $R6 "PAL:_IgnoreLanguage"
 

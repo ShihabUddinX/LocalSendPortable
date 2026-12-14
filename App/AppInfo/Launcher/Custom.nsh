@@ -43,7 +43,7 @@ ${Segment.onInit}
 	; Read language only when synchronization is enabled
 	StrCpy $0 ""
 
-	${If} $R6 != "true"
+	${IfNot} $R6 != "true"
 		ReadEnvStr $0 "PortableApps.comLocaleCode2_INTERNAL"
 	${EndIf}
 

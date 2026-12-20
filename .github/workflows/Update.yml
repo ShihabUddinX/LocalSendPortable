@@ -1,3 +1,4 @@
+
 name: Update LocalSend
 
 on:
@@ -28,25 +29,20 @@ jobs:
               "User-Agent" = "LocalSendPortable-Updater"
             }
 
-          $version = $release.tag_name.TrimStart("v")
+          $upstreamVersion = $release.tag_name.TrimStart("v")
 
-          if ($version -notmatch '^\d+\.\d+\.\d+\.\d+$') {
-            throw "Unexpected upstream version format: $version. Expected: 1.19.1.66"
+          if ($upstreamVersion -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Unexpected upstream release version: $upstreamVersion"
           }
 
-          $parts = $version -split '\.'
-          $displayVersion = "$($parts[0]).$($parts[1]).$($parts[2]) ($($parts[3]))"
+          "upstream_version=$upstreamVersion" >> $env:GITHUB_OUTPUT
 
-          "version=$version" >> $env:GITHUB_OUTPUT
-          "display_version=$displayVersion" >> $env:GITHUB_OUTPUT
-
-          Write-Host "Latest upstream version: $version"
-          Write-Host "Display version: $displayVersion"
+          Write-Host "Latest upstream release: $upstreamVersion"
 
       - name: Download LocalSend packages
         shell: pwsh
         run: |
-          $version = "${{ steps.release.outputs.version }}"
+          $version = "${{ steps.release.outputs.upstream_version }}"
           $base = "https://github.com/localsend/localsend/releases/download/v$version"
 
           $downloads = @(
@@ -80,7 +76,8 @@ jobs:
             Write-Host "Downloaded: $($item.Path)"
           }
 
-      - name: Replace existing LocalSend packages
+      - name: Replace packages and detect build version
+        id: package
         shell: pwsh
         run: |
           $archives = @(
@@ -94,6 +91,8 @@ jobs:
             }
           )
 
+          $detectedVersions = @()
+
           foreach ($item in $archives) {
             $destination = Join-Path $env:GITHUB_WORKSPACE $item.Destination
             $extractDir = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
@@ -103,13 +102,12 @@ jobs:
             New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
             New-Item -ItemType Directory -Force -Path $destination | Out-Null
 
-            # Extract the downloaded ZIP.
             Expand-Archive `
               -Path $item.Zip `
               -DestinationPath $extractDir `
               -Force
 
-            # Handle ZIPs that contain one wrapper directory.
+            # Handle ZIPs containing a single wrapper directory.
             $sourceDir = $extractDir
             $topLevel = @(Get-ChildItem -LiteralPath $extractDir -Force)
 
@@ -120,7 +118,48 @@ jobs:
               $sourceDir = $topLevel[0].FullName
             }
 
-            # Remove every settings.json from the downloaded package.
+            # Detect the LocalSend executable using its Windows file metadata.
+            $executables = Get-ChildItem `
+              -LiteralPath $sourceDir `
+              -Filter "*.exe" `
+              -File `
+              -Recurse
+
+            $localSendExe = $null
+
+            foreach ($exe in $executables) {
+              $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($exe.FullName)
+
+              if (
+                $info.OriginalFilename -ieq "localsend_app.exe" -or
+                $info.ProductName -eq "LocalSend"
+              ) {
+                $localSendExe = $exe
+                break
+              }
+            }
+
+            if (!$localSendExe) {
+              throw "LocalSend executable was not found in $($item.Name) package."
+            }
+
+            $fileInfo = [System.Diagnostics.FileVersionInfo]::GetVersionInfo(
+              $localSendExe.FullName
+            )
+
+            $fileVersion = $fileInfo.FileVersion.Trim()
+
+            if ($fileVersion -notmatch '^\d+\.\d+\.\d+\.\d+$') {
+              throw "Unexpected EXE FileVersion: $fileVersion"
+            }
+
+            Write-Host "Executable: $($localSendExe.FullName)"
+            Write-Host "EXE FileVersion: $fileVersion"
+            Write-Host "EXE ProductVersion: $($fileInfo.ProductVersion)"
+
+            $detectedVersions += $fileVersion
+
+            # Remove all settings.json files from the downloaded package.
             $settingsFiles = @(
               Get-ChildItem `
                 -LiteralPath $sourceDir `
@@ -135,17 +174,17 @@ jobs:
               Remove-Item -LiteralPath $settingsFile.FullName -Force
             }
 
-            # Preserve the existing portable marker and settings directory.
+            # Preserve existing portable configuration.
             $preserveNames = @(".portable", "settings")
 
-            # Remove the old package files, keeping the preserved items.
+            # Remove old package files.
             Get-ChildItem -LiteralPath $destination -Force |
               Where-Object {
                 $_.Name -notin $preserveNames
               } |
               Remove-Item -Recurse -Force
 
-            # Copy the new upstream package into the existing package folder.
+            # Copy new upstream files.
             Get-ChildItem -LiteralPath $sourceDir -Force |
               Copy-Item -Destination $destination -Recurse -Force
 
@@ -154,12 +193,27 @@ jobs:
             Write-Host "Updated package: $destination"
           }
 
+          # Both architectures should report the same application version.
+          if ($detectedVersions[0] -ne $detectedVersions[1]) {
+            throw "x64 and ARM64 EXE versions do not match: $($detectedVersions -join ', ')"
+          }
+
+          $version = $detectedVersions[0]
+          $parts = $version -split '\.'
+          $displayVersion = "$($parts[0]).$($parts[1]).$($parts[2]) ($($parts[3]))"
+
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "display_version=$displayVersion" >> $env:GITHUB_OUTPUT
+
+          Write-Host "`nDetected package version: $version"
+          Write-Host "Display version: $displayVersion"
+
       - name: Update package version information
         shell: pwsh
         run: |
           $path = Join-Path $env:GITHUB_WORKSPACE "App/AppInfo/appinfo.ini"
-          $version = "${{ steps.release.outputs.version }}"
-          $displayVersion = "${{ steps.release.outputs.display_version }}"
+          $version = "${{ steps.package.outputs.version }}"
+          $displayVersion = "${{ steps.package.outputs.display_version }}"
 
           if (!(Test-Path $path)) {
             throw "appinfo.ini was not found."
@@ -201,7 +255,6 @@ jobs:
         run: |
           $marker = Join-Path $env:GITHUB_WORKSPACE "Unchange.NotUpdated"
 
-          # Check package files and appinfo.ini, excluding the marker itself.
           $status = git status --porcelain -- `
             "App/AppInfo/appinfo.ini" `
             "App/LocalSend64" `
@@ -209,16 +262,12 @@ jobs:
 
           if ([string]::IsNullOrWhiteSpace(($status -join ""))) {
             $timestamp = [DateTime]::UtcNow.ToString("yyyy-MM-dd HH:mm:ss 'UTC'")
-            $version = "${{ steps.release.outputs.version }}"
+            $version = "${{ steps.package.outputs.version }}"
 
-            @"
-          No package changes were detected during this manual update run.
+            "No package changes detected.`nVersion: $version`nChecked: $timestamp" |
+              Set-Content -LiteralPath $marker -Encoding UTF8
 
-          Upstream version: $version
-          Checked at: $timestamp
-          "@ | Set-Content -LiteralPath $marker -Encoding UTF8
-
-            Write-Host "No package changes detected. Created Unchange.NotUpdated."
+            Write-Host "Created Unchange.NotUpdated marker."
           }
           else {
             if (Test-Path $marker) {
@@ -234,31 +283,29 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
           branch: update-localsend
           delete-branch: false
-          commit-message: "Update LocalSend to v${{ steps.release.outputs.version }}"
-          title: "Update LocalSend to v${{ steps.release.outputs.version }}"
+          commit-message: "Update LocalSend to v${{ steps.package.outputs.version }}"
+          title: "Update LocalSend to v${{ steps.package.outputs.version }}"
           body: |
             ## LocalSend Portable Update
 
-            This PR was generated by manually running the update workflow.
+            Manually generated update from upstream LocalSend.
 
-            **Upstream version:** `${{ steps.release.outputs.version }}`
-            **Display version:** `${{ steps.release.outputs.display_version }}`
+            **Upstream release:** v${{ steps.release.outputs.upstream_version }}
+            **Detected EXE FileVersion:** ${{ steps.package.outputs.version }}
+            **Display version:** ${{ steps.package.outputs.display_version }}
 
-            ### Updated packages
+            ### Updated architectures
             - Windows x86-64
             - Windows ARM64
 
-            ### Package metadata
-            - `PackageVersion`
-            - `DisplayVersion`
-
             ### Package handling
-            - Removed downloaded `settings.json` files.
-            - Replaced the existing LocalSend package files.
-            - Preserved the existing `.portable` marker and `settings` directory.
-            - If no package changes were detected, `Unchange.NotUpdated` was added as a marker.
+            - Removed downloaded settings.json files.
+            - Replaced existing package files.
+            - Preserved .portable and settings.
+            - Detected build version from the executable's Windows file metadata.
+            - Created Unchange.NotUpdated if no package changes were detected.
 
-            **Source:** https://github.com/localsend/localsend/releases/tag/v${{ steps.release.outputs.version }}
+            Source: https://github.com/localsend/localsend/releases/tag/v${{ steps.release.outputs.upstream_version }}
           labels: |
             automated
             update

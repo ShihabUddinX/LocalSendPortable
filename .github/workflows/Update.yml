@@ -3,6 +3,9 @@ name: Update LocalSend
 
 on:
   workflow_dispatch:
+  schedule:
+    # Runs daily at 04:00 UTC (10:00 AM Asia/Dhaka)
+    - cron: '0 4 * * *'
 
 permissions:
   contents: write

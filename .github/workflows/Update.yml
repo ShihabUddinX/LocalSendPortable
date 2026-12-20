@@ -1,9 +1,6 @@
-
 name: Update LocalSend
 
 on:
-  schedule:
-    - cron: "0 6 * * *"
   workflow_dispatch:
 
 permissions:
@@ -12,7 +9,9 @@ permissions:
 
 jobs:
   update:
+    name: Update LocalSend packages
     runs-on: windows-latest
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
@@ -23,56 +22,65 @@ jobs:
         shell: pwsh
         run: |
           $release = Invoke-RestMethod `
-            -Uri "https://api.github.com/repos/localsend/localsend/releases/latest"
+            -Uri "https://api.github.com/repos/localsend/localsend/releases/latest" `
+            -Headers @{
+              "Accept" = "application/vnd.github+json"
+              "User-Agent" = "LocalSendPortable-Updater"
+            }
 
           $version = $release.tag_name.TrimStart("v")
 
+          if ($version -notmatch '^\d+\.\d+\.\d+\.\d+$') {
+            throw "Unexpected upstream version format: $version. Expected: 1.19.1.66"
+          }
+
+          $parts = $version -split '\.'
+          $displayVersion = "$($parts[0]).$($parts[1]).$($parts[2]) ($($parts[3]))"
+
           "version=$version" >> $env:GITHUB_OUTPUT
+          "display_version=$displayVersion" >> $env:GITHUB_OUTPUT
 
-          Write-Host "Latest LocalSend version: $version"
+          Write-Host "Latest upstream version: $version"
+          Write-Host "Display version: $displayVersion"
 
-      - name: Check current version
-        id: check
-        shell: pwsh
-        run: |
-          $ini = Get-Content "App/AppInfo/appinfo.ini" -Raw
-
-          if ($ini -match '(?m)^PackageVersion=(.+)$') {
-            $current = $Matches[1].Trim()
-          } else {
-            throw "PackageVersion not found in appinfo.ini"
-          }
-
-          $latest = "${{ steps.release.outputs.version }}"
-
-          Write-Host "Current version: $current"
-          Write-Host "Latest version: $latest"
-
-          if ($current -eq $latest) {
-            "update=false" >> $env:GITHUB_OUTPUT
-            Write-Host "Already up to date."
-          } else {
-            "update=true" >> $env:GITHUB_OUTPUT
-          }
-
-      - name: Download LocalSend
-        if: steps.check.outputs.update == 'true'
+      - name: Download LocalSend packages
         shell: pwsh
         run: |
           $version = "${{ steps.release.outputs.version }}"
-
           $base = "https://github.com/localsend/localsend/releases/download/v$version"
 
-          Invoke-WebRequest `
-            "$base/LocalSend-$version-windows-x86-64.zip" `
-            -OutFile "$env:RUNNER_TEMP/LocalSend-x64.zip"
+          $downloads = @(
+            @{
+              Name = "x64"
+              Url = "$base/LocalSend-$version-windows-x86-64.zip"
+              Path = "$env:RUNNER_TEMP/LocalSend-x64.zip"
+            },
+            @{
+              Name = "ARM64"
+              Url = "$base/LocalSend-$version-windows-arm-64.zip"
+              Path = "$env:RUNNER_TEMP/LocalSend-arm64.zip"
+            }
+          )
 
-          Invoke-WebRequest `
-            "$base/LocalSend-$version-windows-arm-64.zip" `
-            -OutFile "$env:RUNNER_TEMP/LocalSend-arm64.zip"
+          foreach ($item in $downloads) {
+            Write-Host "Downloading $($item.Name)..."
 
-      - name: Update LocalSend files
-        if: steps.check.outputs.update == 'true'
+            Invoke-WebRequest `
+              -Uri $item.Url `
+              -OutFile $item.Path
+
+            if (!(Test-Path $item.Path)) {
+              throw "Download failed: $($item.Name)"
+            }
+
+            if ((Get-Item $item.Path).Length -eq 0) {
+              throw "Downloaded ZIP is empty: $($item.Name)"
+            }
+
+            Write-Host "Downloaded: $($item.Path)"
+          }
+
+      - name: Replace existing LocalSend packages
         shell: pwsh
         run: |
           $archives = @(
@@ -87,39 +95,85 @@ jobs:
           )
 
           foreach ($item in $archives) {
-            $destination = $item.Destination
-            $temp = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid())
+            $destination = Join-Path $env:GITHUB_WORKSPACE $item.Destination
+            $extractDir = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
 
-            New-Item -ItemType Directory -Path $temp | Out-Null
+            Write-Host "`nProcessing: $($item.Destination)"
 
+            New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
+            New-Item -ItemType Directory -Force -Path $destination | Out-Null
+
+            # Extract the downloaded ZIP.
             Expand-Archive `
               -Path $item.Zip `
-              -DestinationPath $temp `
+              -DestinationPath $extractDir `
               -Force
 
-            # Preserve portable configuration
-            $preserve = @(".portable", "settings")
+            # Handle ZIPs that contain one wrapper directory.
+            $sourceDir = $extractDir
+            $topLevel = @(Get-ChildItem -LiteralPath $extractDir -Force)
 
+            if (
+              $topLevel.Count -eq 1 -and
+              $topLevel[0].PSIsContainer
+            ) {
+              $sourceDir = $topLevel[0].FullName
+            }
+
+            # Remove every settings.json from the downloaded package.
+            $settingsFiles = @(
+              Get-ChildItem `
+                -LiteralPath $sourceDir `
+                -Filter "settings.json" `
+                -File `
+                -Recurse `
+                -Force
+            )
+
+            foreach ($settingsFile in $settingsFiles) {
+              Write-Host "Removing downloaded settings file: $($settingsFile.FullName)"
+              Remove-Item -LiteralPath $settingsFile.FullName -Force
+            }
+
+            # Preserve the existing portable marker and settings directory.
+            $preserveNames = @(".portable", "settings")
+
+            # Remove the old package files, keeping the preserved items.
             Get-ChildItem -LiteralPath $destination -Force |
-              Where-Object { $_.Name -notin $preserve } |
+              Where-Object {
+                $_.Name -notin $preserveNames
+              } |
               Remove-Item -Recurse -Force
 
-            # Copy new upstream files
-            Copy-Item "$temp/*" `
-              -Destination $destination `
-              -Recurse -Force
+            # Copy the new upstream package into the existing package folder.
+            Get-ChildItem -LiteralPath $sourceDir -Force |
+              Copy-Item -Destination $destination -Recurse -Force
 
-            Remove-Item $temp -Recurse -Force
+            Remove-Item -LiteralPath $extractDir -Recurse -Force
+
+            Write-Host "Updated package: $destination"
           }
 
-      - name: Update appinfo.ini
-        if: steps.check.outputs.update == 'true'
+      - name: Update package version information
         shell: pwsh
         run: |
-          $path = "App/AppInfo/appinfo.ini"
+          $path = Join-Path $env:GITHUB_WORKSPACE "App/AppInfo/appinfo.ini"
           $version = "${{ steps.release.outputs.version }}"
+          $displayVersion = "${{ steps.release.outputs.display_version }}"
 
-          $content = Get-Content $path -Raw
+          if (!(Test-Path $path)) {
+            throw "appinfo.ini was not found."
+          }
+
+          $content = Get-Content -LiteralPath $path -Raw
+
+          if ($content -notmatch '(?m)^PackageVersion=') {
+            throw "PackageVersion entry was not found."
+          }
+
+          if ($content -notmatch '(?m)^DisplayVersion=') {
+            throw "DisplayVersion entry was not found."
+          }
 
           $content = [regex]::Replace(
             $content,
@@ -130,38 +184,81 @@ jobs:
           $content = [regex]::Replace(
             $content,
             '(?m)^DisplayVersion=.*$',
-            "DisplayVersion=$version"
+            "DisplayVersion=$displayVersion"
           )
 
-          Set-Content -Path $path -Value $content -Encoding UTF8 -NoNewline
+          Set-Content `
+            -LiteralPath $path `
+            -Value $content `
+            -Encoding UTF8 `
+            -NoNewline
 
-      - name: Create Pull Request
-        if: steps.check.outputs.update == 'true'
+          Write-Host "PackageVersion: $version"
+          Write-Host "DisplayVersion: $displayVersion"
+
+      - name: Create marker if package has no changes
+        shell: pwsh
+        run: |
+          $marker = Join-Path $env:GITHUB_WORKSPACE "Unchange.NotUpdated"
+
+          # Check package files and appinfo.ini, excluding the marker itself.
+          $status = git status --porcelain -- `
+            "App/AppInfo/appinfo.ini" `
+            "App/LocalSend64" `
+            "App/LocalSendarm64"
+
+          if ([string]::IsNullOrWhiteSpace(($status -join ""))) {
+            $timestamp = [DateTime]::UtcNow.ToString("yyyy-MM-dd HH:mm:ss 'UTC'")
+            $version = "${{ steps.release.outputs.version }}"
+
+            @"
+          No package changes were detected during this manual update run.
+
+          Upstream version: $version
+          Checked at: $timestamp
+          "@ | Set-Content -LiteralPath $marker -Encoding UTF8
+
+            Write-Host "No package changes detected. Created Unchange.NotUpdated."
+          }
+          else {
+            if (Test-Path $marker) {
+              Remove-Item -LiteralPath $marker -Force
+            }
+
+            Write-Host "Package changes detected."
+          }
+
+      - name: Create or update Pull Request
         uses: peter-evans/create-pull-request@v7
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          branch: update-localsend-${{ steps.release.outputs.version }}
-          delete-branch: true
+          branch: update-localsend
+          delete-branch: false
           commit-message: "Update LocalSend to v${{ steps.release.outputs.version }}"
           title: "Update LocalSend to v${{ steps.release.outputs.version }}"
           body: |
-            ## LocalSend Update
+            ## LocalSend Portable Update
 
-            Automatically generated update from upstream.
+            This PR was generated by manually running the update workflow.
 
-            **Version:** v${{ steps.release.outputs.version }}
+            **Upstream version:** `${{ steps.release.outputs.version }}`
+            **Display version:** `${{ steps.release.outputs.display_version }}`
 
-            ### Updated architectures
+            ### Updated packages
             - Windows x86-64
             - Windows ARM64
 
-            ### Updated metadata
-            - PackageVersion
-            - DisplayVersion
+            ### Package metadata
+            - `PackageVersion`
+            - `DisplayVersion`
 
-            Portable configuration (`.portable` and `settings`) preserved.
+            ### Package handling
+            - Removed downloaded `settings.json` files.
+            - Replaced the existing LocalSend package files.
+            - Preserved the existing `.portable` marker and `settings` directory.
+            - If no package changes were detected, `Unchange.NotUpdated` was added as a marker.
 
-            Source: https://github.com/localsend/localsend/releases/tag/v${{ steps.release.outputs.version }}
+            **Source:** https://github.com/localsend/localsend/releases/tag/v${{ steps.release.outputs.version }}
           labels: |
             automated
             update

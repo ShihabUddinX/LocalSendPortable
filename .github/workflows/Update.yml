@@ -149,6 +149,9 @@ jobs:
 
             $fileVersion = $fileInfo.FileVersion.Trim()
 
+            # Normalize Flutter-style version: 1.19.1+66 -> 1.19.1.66
+            $fileVersion = $fileVersion -replace '\+', '.'
+
             if ($fileVersion -notmatch '^\d+\.\d+\.\d+\.\d+$') {
               throw "Unexpected EXE FileVersion: $fileVersion"
             }

@@ -1,6 +1,5 @@
 
       - name: Build LocalSend PAF package
-        id: build
         shell: pwsh
         timeout-minutes: 15
         run: |

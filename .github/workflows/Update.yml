@@ -6,7 +6,6 @@ on:
 
 permissions:
   contents: write
-  pull-requests: write
 
 jobs:
   update:
@@ -15,8 +14,11 @@ jobs:
     timeout-minutes: 30
 
     steps:
-      - name: Checkout repository
+      - name: Checkout main branch
         uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
 
       - name: Get latest LocalSend release
         id: release
@@ -37,7 +39,7 @@ jobs:
 
           "upstream_version=$upstreamVersion" >> $env:GITHUB_OUTPUT
 
-          Write-Host "Latest upstream version: $upstreamVersion"
+          Write-Host "Latest upstream release: $upstreamVersion"
 
       - name: Download LocalSend packages
         shell: pwsh
@@ -61,17 +63,48 @@ jobs:
           foreach ($item in $downloads) {
             Write-Host "Downloading $($item.Name)..."
 
-            Invoke-WebRequest -Uri $item.Url -OutFile $item.Path
+            Invoke-WebRequest `
+              -Uri $item.Url `
+              -OutFile $item.Path
 
-            if (!(Test-Path $item.Path) -or (Get-Item $item.Path).Length -eq 0) {
-              throw "Download failed or ZIP is empty: $($item.Name)"
+            if (!(Test-Path $item.Path)) {
+              throw "Download failed: $($item.Name)"
+            }
+
+            if ((Get-Item $item.Path).Length -eq 0) {
+              throw "Downloaded ZIP is empty: $($item.Name)"
             }
           }
 
-      - name: Replace packages and detect version
+      - name: Check version and update packages
         id: package
         shell: pwsh
         run: |
+          $appInfoPath = Join-Path $env:GITHUB_WORKSPACE "App/AppInfo/appinfo.ini"
+
+          if (!(Test-Path $appInfoPath)) {
+            throw "appinfo.ini was not found."
+          }
+
+          $appInfo = Get-Content -LiteralPath $appInfoPath -Raw
+
+          $currentMatch = [regex]::Match(
+            $appInfo,
+            '(?im)^\s*PackageVersion\s*=\s*(.+?)\s*$'
+          )
+
+          if (!$currentMatch.Success) {
+            throw "PackageVersion was not found in appinfo.ini."
+          }
+
+          $currentVersion = $currentMatch.Groups[1].Value.Trim()
+
+          if ($currentVersion -notmatch '^\d+\.\d+\.\d+\.\d+$') {
+            throw "Unexpected current PackageVersion: $currentVersion"
+          }
+
+          Write-Host "Current package version: $currentVersion"
+
           $archives = @(
             @{
               Name = "x64"
@@ -85,23 +118,20 @@ jobs:
             }
           )
 
+          $packages = @()
           $detectedVersions = @()
 
+          # Extract and inspect both architectures before changing the repository.
           foreach ($item in $archives) {
-            $destination = Join-Path $env:GITHUB_WORKSPACE $item.Destination
             $extractDir = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
 
-            Write-Host "`nProcessing: $($item.Destination)"
-
             New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
-            New-Item -ItemType Directory -Force -Path $destination | Out-Null
 
             Expand-Archive `
               -Path $item.Zip `
               -DestinationPath $extractDir `
               -Force
 
-            # Handle ZIPs containing a single wrapper directory.
             $sourceDir = $extractDir
             $topLevel = @(Get-ChildItem -LiteralPath $extractDir -Force)
 
@@ -109,7 +139,6 @@ jobs:
               $sourceDir = $topLevel[0].FullName
             }
 
-            # Find the LocalSend executable.
             $executables = Get-ChildItem `
               -LiteralPath $sourceDir `
               -Filter "*.exe" `
@@ -140,54 +169,26 @@ jobs:
 
             $fileVersion = $fileInfo.FileVersion.Trim()
 
-            # Normalize Flutter version: 1.19.1+66 -> 1.19.1.66
+            # Normalize Flutter-style version: 1.19.1+66 -> 1.19.1.66
             $fileVersion = $fileVersion -replace '\+', '.'
 
             if ($fileVersion -notmatch '^\d+\.\d+\.\d+\.\d+$') {
               throw "Unexpected EXE FileVersion: $fileVersion"
             }
 
-            Write-Host "Executable: $($localSendExe.FullName)"
-            Write-Host "EXE FileVersion: $fileVersion"
-            Write-Host "EXE ProductVersion: $($fileInfo.ProductVersion)"
+            Write-Host "$($item.Name) EXE version: $fileVersion"
 
             $detectedVersions += $fileVersion
 
-            # Remove all downloaded settings.json files.
-            $settingsFiles = @(
-              Get-ChildItem `
-                -LiteralPath $sourceDir `
-                -Filter "settings.json" `
-                -File `
-                -Recurse `
-                -Force
-            )
-
-            foreach ($settingsFile in $settingsFiles) {
-              Write-Host "Removing: $($settingsFile.FullName)"
-              Remove-Item -LiteralPath $settingsFile.FullName -Force
+            $packages += @{
+              Name = $item.Name
+              Source = $sourceDir
+              ExtractDir = $extractDir
+              Destination = Join-Path $env:GITHUB_WORKSPACE $item.Destination
             }
-
-            # Preserve existing portable configuration.
-            $preserveNames = @(".portable", "settings")
-
-            # Remove old package files except preserved items.
-            Get-ChildItem -LiteralPath $destination -Force |
-              Where-Object {
-                $_.Name -notin $preserveNames
-              } |
-              Remove-Item -Recurse -Force
-
-            # Copy new upstream package files.
-            Get-ChildItem -LiteralPath $sourceDir -Force |
-              Copy-Item -Destination $destination -Recurse -Force
-
-            Remove-Item -LiteralPath $extractDir -Recurse -Force
-
-            Write-Host "Updated: $destination"
           }
 
-          # Verify both architectures use the same version.
+          # Both architectures must have the same version.
           if ($detectedVersions.Count -ne 2) {
             throw "Could not detect versions for both architectures."
           }
@@ -196,126 +197,118 @@ jobs:
             throw "x64 and ARM64 versions do not match: $($detectedVersions -join ', ')"
           }
 
-          $version = $detectedVersions[0]
-          $parts = $version -split '\.'
+          $newVersion = $detectedVersions[0]
+
+          Write-Host "New package version: $newVersion"
+
+          # Stop if the downloaded version is not newer.
+          if ([version]$newVersion -le [version]$currentVersion) {
+            throw "No new LocalSend update available. Current: $currentVersion; Latest: $newVersion"
+          }
+
+          Write-Host "New update detected!"
+
+          # Remove downloaded settings.json files and replace packages.
+          foreach ($package in $packages) {
+            Write-Host "`nUpdating $($package.Name)..."
+
+            $settingsFiles = @(
+              Get-ChildItem `
+                -LiteralPath $package.Source `
+                -Filter "settings.json" `
+                -File `
+                -Recurse `
+                -Force
+            )
+
+            foreach ($settingsFile in $settingsFiles) {
+              Write-Host "Removing downloaded settings: $($settingsFile.FullName)"
+              Remove-Item -LiteralPath $settingsFile.FullName -Force
+            }
+
+            New-Item `
+              -ItemType Directory `
+              -Force `
+              -Path $package.Destination |
+              Out-Null
+
+            # Preserve existing portable configuration.
+            $preserveNames = @(".portable", "settings")
+
+            Get-ChildItem -LiteralPath $package.Destination -Force |
+              Where-Object {
+                $_.Name -notin $preserveNames
+              } |
+              Remove-Item -Recurse -Force
+
+            # Copy the new upstream package.
+            Get-ChildItem -LiteralPath $package.Source -Force |
+              Copy-Item -Destination $package.Destination -Recurse -Force
+
+            Remove-Item `
+              -LiteralPath $package.ExtractDir `
+              -Recurse `
+              -Force
+
+            Write-Host "Updated: $($package.Destination)"
+          }
+
+          # Generate DisplayVersion.
+          $parts = $newVersion -split '\.'
           $displayVersion = "$($parts[0]).$($parts[1]).$($parts[2]) ($($parts[3]))"
 
-          "version=$version" >> $env:GITHUB_OUTPUT
-          "display_version=$displayVersion" >> $env:GITHUB_OUTPUT
-
-          Write-Host "`nDetected version: $version"
-          Write-Host "Display version: $displayVersion"
-
-      - name: Update appinfo.ini
-        shell: pwsh
-        run: |
-          $path = Join-Path $env:GITHUB_WORKSPACE "App/AppInfo/appinfo.ini"
-          $version = "${{ steps.package.outputs.version }}"
-          $displayVersion = "${{ steps.package.outputs.display_version }}"
-
-          if (!(Test-Path $path)) {
-            throw "appinfo.ini was not found."
-          }
-
-          $content = Get-Content -LiteralPath $path -Raw
-
-          if ($content -notmatch '(?m)^PackageVersion=') {
-            throw "PackageVersion entry not found."
-          }
-
-          if ($content -notmatch '(?m)^DisplayVersion=') {
-            throw "DisplayVersion entry not found."
-          }
-
-          $content = [regex]::Replace(
-            $content,
-            '(?m)^PackageVersion=.*$',
-            "PackageVersion=$version"
+          # Update appinfo.ini.
+          $appInfo = [regex]::Replace(
+            $appInfo,
+            '(?im)^PackageVersion=.*$',
+            "PackageVersion=$newVersion"
           )
 
-          $content = [regex]::Replace(
-            $content,
-            '(?m)^DisplayVersion=.*$',
+          $appInfo = [regex]::Replace(
+            $appInfo,
+            '(?im)^DisplayVersion=.*$',
             "DisplayVersion=$displayVersion"
           )
 
           Set-Content `
-            -LiteralPath $path `
-            -Value $content `
+            -LiteralPath $appInfoPath `
+            -Value $appInfo `
             -Encoding UTF8 `
             -NoNewline
 
-          Write-Host "PackageVersion: $version"
+          "version=$newVersion" >> $env:GITHUB_OUTPUT
+          "display_version=$displayVersion" >> $env:GITHUB_OUTPUT
+
+          Write-Host "`nPackageVersion: $newVersion"
           Write-Host "DisplayVersion: $displayVersion"
 
-      - name: Create marker if no package changes
-        id: marker
+      - name: Commit and push update to main
         shell: pwsh
         run: |
-          $marker = Join-Path $env:GITHUB_WORKSPACE "Unchange.NotUpdated"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          # Remove any previous marker before checking package changes.
-          if (Test-Path $marker) {
-            Remove-Item -LiteralPath $marker -Force
+          git add -- `
+            App/AppInfo/appinfo.ini `
+            App/LocalSend64 `
+            App/LocalSendarm64
+
+          git diff --cached --quiet
+
+          if ($LASTEXITCODE -eq 0) {
+            throw "No changes were detected after the update."
           }
 
-          $status = git status --porcelain -- `
-            "App/AppInfo/appinfo.ini" `
-            "App/LocalSend64" `
-            "App/LocalSendarm64"
+          git commit -m "Update LocalSend to v${{ steps.package.outputs.version }}"
 
-          if ([string]::IsNullOrWhiteSpace(($status -join ""))) {
-            $version = "${{ steps.package.outputs.version }}"
-            $timestamp = [DateTime]::UtcNow.ToString("yyyy-MM-dd HH:mm:ss 'UTC'")
-
-            @"
-          No LocalSend package changes detected.
-          Version: $version
-          Checked: $timestamp
-          "@ | Set-Content -LiteralPath $marker -Encoding UTF8
-
-            "updated=false" >> $env:GITHUB_OUTPUT
-
-            Write-Host "No package changes detected."
-            Write-Host "Created Unchange.NotUpdated."
-          }
-          else {
-            "updated=true" >> $env:GITHUB_OUTPUT
-
-            Write-Host "Package changes detected."
-            Write-Host "Marker will not be included."
+          if ($LASTEXITCODE -ne 0) {
+            throw "Git commit failed."
           }
 
-      - name: Create or update Pull Request
-        uses: peter-evans/create-pull-request@v7
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          branch: update-localsend
-          delete-branch: false
-          commit-message: "Update LocalSend to v${{ steps.package.outputs.version }}"
-          title: "Update LocalSend to v${{ steps.package.outputs.version }}"
-          body: |
-            ## LocalSend Portable Update
+          git push origin HEAD:main
 
-            Automatically generated update check.
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to push changes to main."
+          }
 
-            **Upstream release:** v${{ steps.release.outputs.upstream_version }}
-            **Detected EXE FileVersion:** ${{ steps.package.outputs.version }}
-            **Display version:** ${{ steps.package.outputs.display_version }}
-
-            **Update status:** ${{ steps.marker.outputs.updated == 'true' && 'Package updated' || 'No package changes detected' }}
-
-            ### Package handling
-            - Windows x86-64
-            - Windows ARM64
-            - Removed downloaded settings.json files.
-            - Preserved existing .portable and settings.
-            - Detected version from executable metadata.
-
-            If no package changes were detected, Unchange.NotUpdated was created as a marker.
-
-            Source: https://github.com/localsend/localsend/releases/tag/v${{ steps.release.outputs.upstream_version }}
-
-          labels: |
-            automated
-            update
+          Write-Host "Successfully updated main branch."

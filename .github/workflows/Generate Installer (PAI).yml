@@ -1,7 +1,16 @@
+
 name: Generate Installer (PAI)
 
 on:
   workflow_dispatch:
+
+  workflow_run:
+    workflows:
+      - Update LocalSend
+    types:
+      - completed
+    branches:
+      - main
 
 permissions:
   contents: write
@@ -9,13 +18,26 @@ permissions:
 jobs:
   build:
     name: Build PAF Installer
+
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (
+        github.event_name == 'workflow_run' &&
+        github.event.workflow_run.conclusion == 'success'
+      )
+
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
 
     steps:
-      - name: Checkout LocalSendPortable
+      # Checkout the latest updated main branch.
+      - name: Checkout updated main branch
         uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
 
+      # Read package version from appinfo.ini.
       - name: Read package version
         id: version
         shell: pwsh
@@ -47,7 +69,7 @@ jobs:
 
           $displayVersion = "$($parts[0]).$($parts[1]).$($parts[2]) ($($parts[3]))"
 
-          # Git refs cannot contain spaces.
+          # Git tags cannot contain spaces.
           $tagVersion = "$($parts[0]).$($parts[1]).$($parts[2])($($parts[3]))-Draft"
 
           "version=$version" >> $env:GITHUB_OUTPUT
@@ -58,19 +80,27 @@ jobs:
           Write-Host "Display version: $displayVersion"
           Write-Host "Git tag: $tagVersion"
 
+      # Install 7-Zip.
       - name: Install 7-Zip
         shell: pwsh
         run: |
           choco install 7zip --yes --no-progress
 
-          $sevenZip = "${env:ProgramFiles}\7-Zip\7z.exe"
+          if ($LASTEXITCODE -ne 0) {
+            throw "7-Zip installation failed."
+          }
+
+          $sevenZip = Join-Path $env:ProgramFiles "7-Zip\7z.exe"
 
           if (!(Test-Path $sevenZip)) {
-            throw "7-Zip installation failed."
+            throw "7-Zip executable was not found."
           }
 
           "SEVENZIP=$sevenZip" >> $env:GITHUB_ENV
 
+          Write-Host "7-Zip: $sevenZip"
+
+      # Download PortableApps.com Installer.
       - name: Download PortableApps.com Installer
         shell: pwsh
         run: |
@@ -95,12 +125,17 @@ jobs:
 
           Write-Host "Downloaded: $downloadPath"
 
+      # Extract PortableApps.com Installer.
       - name: Extract PortableApps.com Installer
         shell: pwsh
         run: |
           $extractDir = Join-Path $env:RUNNER_TEMP "PAInstaller"
 
-          New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
+          New-Item `
+            -ItemType Directory `
+            -Force `
+            -Path $extractDir |
+            Out-Null
 
           & $env:SEVENZIP x `
             $env:PAI_PACKAGE `
@@ -112,7 +147,7 @@ jobs:
           }
 
           $installer = Get-ChildItem `
-            -Path $extractDir `
+            -LiteralPath $extractDir `
             -Filter "PortableApps.comInstaller.exe" `
             -Recurse `
             -File |
@@ -124,8 +159,9 @@ jobs:
 
           "INSTALLER_EXE=$($installer.FullName)" >> $env:GITHUB_ENV
 
-          Write-Host "Installer: $($installer.FullName)"
+          Write-Host "Installer executable: $($installer.FullName)"
 
+      # Generate PAF installer.
       - name: Generate PAF Installer
         id: build
         shell: pwsh
@@ -133,15 +169,16 @@ jobs:
           $appDir = $env:GITHUB_WORKSPACE
 
           Write-Host "Installer: $env:INSTALLER_EXE"
-          Write-Host "App directory: $appDir"
+          Write-Host "Application directory: $appDir"
 
-          # Run the PortableApps.com Installer.
+          # Start PortableApps.com Installer.
           $process = Start-Process `
             -FilePath $env:INSTALLER_EXE `
             -ArgumentList "`"$appDir`"" `
             -WorkingDirectory $appDir `
             -PassThru
 
+          # Wait up to 10 minutes.
           if (!$process.WaitForExit(600000)) {
             Stop-Process `
               -Id $process.Id `
@@ -157,9 +194,9 @@ jobs:
             throw "PortableApps.com Installer failed with exit code $($process.ExitCode)."
           }
 
-          Write-Host "Installer process finished."
+          Write-Host "PortableApps.com Installer process finished."
 
-          # Search possible output locations.
+          # Search for generated PAF package.
           $searchDirectories = @(
             (Split-Path $appDir -Parent),
             $appDir,
@@ -176,8 +213,7 @@ jobs:
             Select-Object -First 1
 
           if (!$package) {
-            Write-Host "PAF installer not found."
-            Write-Host "Searching directory contents..."
+            Write-Host "Generated PAF installer was not found."
 
             foreach ($directory in $searchDirectories) {
               if (Test-Path $directory) {
@@ -194,10 +230,12 @@ jobs:
             throw "Generated LocalSendPortable PAF installer was not found."
           }
 
-          Write-Host "Generated package: $($package.FullName)"
+          Write-Host "Generated PAF package:"
+          Write-Host $package.FullName
 
           "package_path=$($package.FullName)" >> $env:GITHUB_OUTPUT
 
+      # Create GitHub Draft Release.
       - name: Create Draft GitHub Release
         uses: softprops/action-gh-release@v2
         with:

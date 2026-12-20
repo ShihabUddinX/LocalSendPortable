@@ -1,169 +1,55 @@
 
-name: Build LocalSend PAF Installer
-
-on:
-  workflow_dispatch:
-
-permissions:
-  contents: write
-
-jobs:
-  build:
-    runs-on: windows-latest
-
-    steps:
-      - name: Checkout LocalSendPortable
-        uses: actions/checkout@v4
-        with:
-          path: LocalSendPortable
-
-      - name: Read package version
-        id: version
-        shell: pwsh
-        run: |
-          $path = "LocalSendPortable/App/AppInfo/appinfo.ini"
-
-          if (!(Test-Path $path)) {
-            throw "appinfo.ini not found."
-          }
-
-          $ini = Get-Content $path -Raw
-
-          if ($ini -match '(?m)^PackageVersion=(.+)$') {
-            $version = $Matches[1].Trim()
-          } else {
-            throw "PackageVersion not found."
-          }
-
-          "version=$version" >> $env:GITHUB_OUTPUT
-
-          Write-Host "Package version: $version"
-
-      - name: Install 7-Zip
-        shell: pwsh
-        run: |
-          choco install 7zip -y --no-progress
-
-          $sevenZip = "C:\Program Files\7-Zip\7z.exe"
-
-          if (!(Test-Path $sevenZip)) {
-            throw "7-Zip installation failed."
-          }
-
-          "SEVENZIP=$sevenZip" >> $env:GITHUB_ENV
-
-      - name: Download PortableApps.com Installer
-        shell: pwsh
-        run: |
-          $url = "https://portableapps.com/redir2/?a=PortableApps.comInstaller&s=s&d=pa&f=PortableApps.comInstaller_3.9.26.paf.exe"
-
-          $download = "$env:RUNNER_TEMP\PortableApps.comInstaller_3.9.26.paf.exe"
-
-          Invoke-WebRequest -Uri $url -OutFile $download
-
-          if (!(Test-Path $download)) {
-            throw "Installer download failed."
-          }
-
-          Write-Host "Downloaded: $download"
-
-      - name: Extract PortableApps.com Installer
-        shell: pwsh
-        run: |
-          $archive = "$env:RUNNER_TEMP\PortableApps.comInstaller_3.9.26.paf.exe"
-          $destination = "$env:RUNNER_TEMP\PAInstaller"
-
-          New-Item -ItemType Directory -Path $destination -Force | Out-Null
-
-          & $env:SEVENZIP x $archive "-o$destination" -y
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "7-Zip extraction failed."
-          }
-
-          $installer = Get-ChildItem $destination `
-            -Filter "PortableApps.comInstaller.exe" `
-            -File -Recurse |
-            Select-Object -First 1
-
-          if (!$installer) {
-            throw "PortableApps.comInstaller.exe not found."
-          }
-
-          "INSTALLER_EXE=$($installer.FullName)" >> $env:GITHUB_ENV
-
-          Write-Host "Installer found: $($installer.FullName)"
-
       - name: Build LocalSend PAF package
         id: build
         shell: pwsh
+        timeout-minutes: 15
         run: |
           $appDir = Join-Path $env:GITHUB_WORKSPACE "LocalSendPortable"
 
           if (!(Test-Path "$appDir\App\AppInfo\appinfo.ini")) {
-            throw "Invalid LocalSendPortable directory."
+            throw "Invalid LocalSendPortable directory: $appDir"
           }
 
           Write-Host "Installer: $env:INSTALLER_EXE"
-          Write-Host "Working directory: $env:GITHUB_WORKSPACE"
-          Write-Host "App directory: $appDir"
+          Write-Host "Source directory: $appDir"
+          Write-Host "Starting PAF packaging..."
 
-          Push-Location $env:GITHUB_WORKSPACE
+          Push-Location (Split-Path $appDir -Parent)
 
           try {
-            $process = Start-Process `
-              -FilePath $env:INSTALLER_EXE `
-              -ArgumentList '"LocalSendPortable"' `
-              -WorkingDirectory $env:GITHUB_WORKSPACE `
-              -Wait `
-              -PassThru
+            & $env:INSTALLER_EXE "$appDir"
 
-            Write-Host "Installer exit code: $($process.ExitCode)"
+            $exitCode = $LASTEXITCODE
 
-            if ($process.ExitCode -ne 0) {
-              throw "PortableApps.com Installer failed with exit code $($process.ExitCode)."
+            Write-Host "Installer exit code: $exitCode"
+
+            if ($exitCode -ne 0) {
+              throw "PAF packaging failed. Exit code: $exitCode"
             }
           }
           finally {
             Pop-Location
           }
 
-          Write-Host "Searching for generated PAF package..."
+          Write-Host "Searching for generated package..."
 
           $packages = @(
-            Get-ChildItem $env:GITHUB_WORKSPACE `
+            Get-ChildItem (Split-Path $appDir -Parent) `
               -Filter "LocalSendPortable_*.paf.exe" `
-              -File -Recurse
+              -File
           )
 
           if ($packages.Count -eq 0) {
-            throw "Generated LocalSendPortable PAF package not found."
+            throw "Generated PAF package not found."
           }
 
           if ($packages.Count -gt 1) {
-            throw "Multiple PAF packages found: $($packages.Count)"
+            throw "Multiple PAF packages found."
           }
 
           $package = $packages[0]
 
-          Write-Host "Generated package: $($package.FullName)"
+          Write-Host "Package created: $($package.FullName)"
 
           "package_path=$($package.FullName)" >> $env:GITHUB_OUTPUT
           "package_name=$($package.Name)" >> $env:GITHUB_OUTPUT
-
-      - name: Create Draft GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: "localsendportable-build-${{ github.run_number }}"
-          name: "LocalSendPortable ${{ steps.version.outputs.version }}"
-          draft: true
-          generate_release_notes: true
-          files: ${{ steps.build.outputs.package_path }}
-          body: |
-            ## LocalSendPortable PAF Installer
-
-            **Package Version:** ${{ steps.version.outputs.version }}
-
-            Automatically generated using PortableApps.com Installer 3.9.26.
-
-            This release is a draft and has not been published.

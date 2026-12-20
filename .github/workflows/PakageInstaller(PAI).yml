@@ -1,6 +1,5 @@
 
 name: Build LocalSend PAF Installer
-id: Build
 
 on:
   push:

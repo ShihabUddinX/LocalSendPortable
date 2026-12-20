@@ -73,9 +73,9 @@ jobs:
             throw "PortableApps.com Installer download failed."
           }
 
-          Write-Host "Downloaded: $downloadPath"
-
           "PAI_PACKAGE=$downloadPath" >> $env:GITHUB_ENV
+
+          Write-Host "Downloaded: $downloadPath"
 
       - name: Extract PortableApps.com Installer
         shell: pwsh
@@ -116,21 +116,16 @@ jobs:
           Write-Host "Installer: $env:INSTALLER_EXE"
           Write-Host "App directory: $appDir"
 
-          # Start the PortableApps.com Installer.
           $process = Start-Process `
             -FilePath $env:INSTALLER_EXE `
             -ArgumentList "`"$appDir`"" `
             -WorkingDirectory $appDir `
             -PassThru
 
-          # Prevent an indefinitely stuck process.
           if (!$process.WaitForExit(600000)) {
             Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
 
-            throw @"
-          PortableApps.com Installer did not finish within 10 minutes.
-          It may be waiting for GUI interaction.
-          "@
+            throw "PortableApps.com Installer timed out after 10 minutes."
           }
 
           $process.Refresh()
@@ -141,23 +136,42 @@ jobs:
 
           Write-Host "Installer process finished."
 
-          # Find the generated PAF installer.
+          # Search the app directory, its parent and temporary directory.
+          $searchDirectories = @(
+            (Split-Path $appDir -Parent),
+            $appDir,
+            $env:RUNNER_TEMP
+          )
+
           $package = Get-ChildItem `
-            -Path $env:GITHUB_WORKSPACE `
+            -Path $searchDirectories `
             -Filter "LocalSendPortable_*.paf.exe" `
             -File `
-            -Recurse |
+            -Recurse `
+            -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending |
             Select-Object -First 1
 
           if (!$package) {
+            Write-Host "PAF installer not found."
+            Write-Host "Searching directory contents..."
+
+            foreach ($directory in $searchDirectories) {
+              if (Test-Path $directory) {
+                Write-Host "`nDirectory: $directory"
+
+                Get-ChildItem $directory -File |
+                  Select-Object Name, Length, LastWriteTime |
+                  Format-Table -AutoSize
+              }
+            }
+
             throw "Generated LocalSendPortable PAF installer was not found."
           }
 
           Write-Host "Generated package: $($package.FullName)"
 
           "package_path=$($package.FullName)" >> $env:GITHUB_OUTPUT
-
-          "version=${{ steps.version.outputs.version }}" >> $env:GITHUB_OUTPUT
 
       - name: Create Draft GitHub Release
         uses: softprops/action-gh-release@v2

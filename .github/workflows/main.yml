@@ -1,0 +1,167 @@
+
+name: Update LocalSend
+
+on:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  update:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Get latest LocalSend release
+        id: release
+        shell: pwsh
+        run: |
+          $release = Invoke-RestMethod `
+            -Uri "https://api.github.com/repos/localsend/localsend/releases/latest"
+
+          $version = $release.tag_name.TrimStart("v")
+
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+          Write-Host "Latest LocalSend version: $version"
+
+      - name: Check current version
+        id: check
+        shell: pwsh
+        run: |
+          $ini = Get-Content "App/AppInfo/appinfo.ini" -Raw
+
+          if ($ini -match '(?m)^PackageVersion=(.+)$') {
+            $current = $Matches[1].Trim()
+          } else {
+            throw "PackageVersion not found in appinfo.ini"
+          }
+
+          $latest = "${{ steps.release.outputs.version }}"
+
+          Write-Host "Current version: $current"
+          Write-Host "Latest version: $latest"
+
+          if ($current -eq $latest) {
+            "update=false" >> $env:GITHUB_OUTPUT
+            Write-Host "Already up to date."
+          } else {
+            "update=true" >> $env:GITHUB_OUTPUT
+          }
+
+      - name: Download LocalSend
+        if: steps.check.outputs.update == 'true'
+        shell: pwsh
+        run: |
+          $version = "${{ steps.release.outputs.version }}"
+
+          $base = "https://github.com/localsend/localsend/releases/download/v$version"
+
+          Invoke-WebRequest `
+            "$base/LocalSend-$version-windows-x86-64.zip" `
+            -OutFile "$env:RUNNER_TEMP/LocalSend-x64.zip"
+
+          Invoke-WebRequest `
+            "$base/LocalSend-$version-windows-arm-64.zip" `
+            -OutFile "$env:RUNNER_TEMP/LocalSend-arm64.zip"
+
+      - name: Update LocalSend files
+        if: steps.check.outputs.update == 'true'
+        shell: pwsh
+        run: |
+          $archives = @(
+            @{
+              Zip = "$env:RUNNER_TEMP/LocalSend-x64.zip"
+              Destination = "App/LocalSend64"
+            },
+            @{
+              Zip = "$env:RUNNER_TEMP/LocalSend-arm64.zip"
+              Destination = "App/LocalSendarm64"
+            }
+          )
+
+          foreach ($item in $archives) {
+            $destination = $item.Destination
+            $temp = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid())
+
+            New-Item -ItemType Directory -Path $temp | Out-Null
+
+            Expand-Archive `
+              -Path $item.Zip `
+              -DestinationPath $temp `
+              -Force
+
+            # Preserve portable configuration
+            $preserve = @(".portable", "settings")
+
+            Get-ChildItem -LiteralPath $destination -Force |
+              Where-Object { $_.Name -notin $preserve } |
+              Remove-Item -Recurse -Force
+
+            # Copy new upstream files
+            Copy-Item "$temp/*" `
+              -Destination $destination `
+              -Recurse -Force
+
+            Remove-Item $temp -Recurse -Force
+          }
+
+      - name: Update appinfo.ini
+        if: steps.check.outputs.update == 'true'
+        shell: pwsh
+        run: |
+          $path = "App/AppInfo/appinfo.ini"
+          $version = "${{ steps.release.outputs.version }}"
+
+          $content = Get-Content $path -Raw
+
+          $content = [regex]::Replace(
+            $content,
+            '(?m)^PackageVersion=.*$',
+            "PackageVersion=$version"
+          )
+
+          $content = [regex]::Replace(
+            $content,
+            '(?m)^DisplayVersion=.*$',
+            "DisplayVersion=$version"
+          )
+
+          Set-Content -Path $path -Value $content -Encoding UTF8 -NoNewline
+
+      - name: Create Pull Request
+        if: steps.check.outputs.update == 'true'
+        uses: peter-evans/create-pull-request@v7
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          branch: update-localsend-${{ steps.release.outputs.version }}
+          delete-branch: true
+          commit-message: "Update LocalSend to v${{ steps.release.outputs.version }}"
+          title: "Update LocalSend to v${{ steps.release.outputs.version }}"
+          body: |
+            ## LocalSend Update
+
+            Automatically generated update from upstream.
+
+            **Version:** v${{ steps.release.outputs.version }}
+
+            ### Updated architectures
+            - Windows x86-64
+            - Windows ARM64
+
+            ### Updated metadata
+            - PackageVersion
+            - DisplayVersion
+
+            Portable configuration (`.portable` and `settings`) preserved.
+
+            Source: https://github.com/localsend/localsend/releases/tag/v${{ steps.release.outputs.version }}
+          labels: |
+            automated
+            update

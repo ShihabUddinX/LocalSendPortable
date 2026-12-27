@@ -24,9 +24,8 @@ LocalSendPortable.exe. The options in the INI file are as follows:
    AdditionalParameters=
    DisableSplashScreen=false
    RunLocally=false
-   DownloadDir=
 
-(The header is madantory [LocalSendPortable])
+(The header is not required!)
 
 The AdditionalParameters entry allows you to pass additional command-line
 parameters to the application.
